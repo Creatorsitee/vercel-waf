@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "axios": "^1.7.0"
+    "axios": "^1.7.0",
+    "https-proxy-agent": "^7.0.5",
+    "@vercel/kv": "^3.0.0"
   }
 }
