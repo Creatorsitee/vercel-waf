@@ -92,22 +92,28 @@ async function throttle() {
   lastReq = Date.now();
 }
 
-/* ---------- KV cache (opsional, Vercel KV / Upstash) ---------- */
+/* ---------- KV cache (MOCKED — in-memory, data lost on container sleep) ---------- */
 
-let kv = null;
-let kvLoaded = false;
+const kvStore = new Map();
+const kvStub = {
+  get: async (key) => {
+    const entry = kvStore.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt && Date.now() > entry.expiresAt) {
+      kvStore.delete(key);
+      return null;
+    }
+    return entry.value;
+  },
+  set: async (key, value, opts = {}) => {
+    const expiresAt = opts?.ex ? Date.now() + opts.ex * 1000 : null;
+    kvStore.set(key, { value, expiresAt });
+    return 'OK';
+  },
+};
+
 async function getKV() {
-  if (kvLoaded) return kv;
-  kvLoaded = true;
-  if (!process.env.KV_REST_API_URL || !process.env.KV_REST_API_TOKEN) return null;
-  try {
-    const mod = await import('@vercel/kv');
-    kv = mod.kv;
-  } catch (e) {
-    console.warn('KV gagal dimuat:', e.message);
-    kv = null;
-  }
-  return kv;
+  return kvStub;
 }
 
 async function cacheGet(key) {
@@ -192,9 +198,36 @@ async function findMatchingKey(prefix, requiredPrefix) {
   throw new Error('findMatchingKey exceeded MAX_ITER');
 }
 
+function extractChallengeToken(res) {
+  const headerToken = res?.headers?.['x-vercel-challenge-token'];
+  if (typeof headerToken === 'string' && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  const body = String(res?.data ?? '');
+  const marker = 'window._vcrct="';
+  if (body.includes(marker)) {
+    const after = body.split(marker)[1];
+    const token = after?.split('"')[0];
+    if (token) return token;
+  }
+  return null;
+}
+
+function getChallengeVersion(token) {
+  const ver = String(token || '').split('.')[0];
+  return ver || null;
+}
+
 async function solveChallenge(challengeToken) {
-  const decodedToken = atob(challengeToken.split('.')[3]);
+  const parts = String(challengeToken || '').split('.');
+  if (parts.length < 4 || !parts[3]) {
+    throw new Error('Invalid challenge token format');
+  }
+  const decodedToken = atob(parts[3]);
   const [prefix, suffix, startHash, iterations] = decodedToken.split(';');
+  if (!startHash || !iterations || startHash.length > 16) {
+    throw new Error('Unsupported challenge token payload (likely Vercel v2 WASM checkpoint)');
+  }
   let currentHash = startHash;
   const keys = [];
 
@@ -228,35 +261,37 @@ async function submitChallengeSolution(baseUrl, challengeToken, solution) {
 
 /* ---------- Fetch HTML final dengan cookie ---------- */
 
-async function fetchFinalWithCookie(baseUrl, cookieStr) {
+async function fetchFinalWithCookie(targetUrl, cookieStr) {
   const headers = { ...BROWSER_HEADERS };
   if (cookieStr) headers.Cookie = cookieStr;
-  return httpGet(baseUrl, { headers });
+  return httpGet(targetUrl, { headers });
 }
 
 /* =========================================================
    CORE: full flow dengan cache + clearance + retry
    ========================================================= */
 
-async function fetchWithChallenge(baseUrl, opts = {}) {
-  const marker = 'window._vcrct="';
+async function fetchWithChallenge(targetUrl, opts = {}) {
+  const baseUrl = new URL(targetUrl).origin;
 
-  // 1. coba clearance cookie yang tersimpan
+  // 1. coba clearance cookie yang tersimpan (per origin)
   const savedClearance = await getClearance(baseUrl);
   if (savedClearance) {
     await throttle();
-    const r = await fetchFinalWithCookie(baseUrl, savedClearance);
-    if (r.status === 200 && !String(r.data).includes(marker)) {
+    const r = await fetchFinalWithCookie(targetUrl, savedClearance);
+    if (r.status === 200 && !extractChallengeToken(r)) {
       return { status: 200, html: r.data, fromClearance: true, challenge: null };
     }
   }
 
-  // 2. request awal (fresh)
+  // 2. request awal (fresh) ke full URL
   await throttle();
-  const first = await httpGet(baseUrl);
+  const first = await httpGet(targetUrl);
   const errorData = String(first.data ?? '');
+  const token = extractChallengeToken(first);
+  const mitigated = first.headers?.['x-vercel-mitigated'] || null;
 
-  if (first.status === 429) {
+  if (first.status === 429 && !token && mitigated !== 'challenge') {
     return {
       status: 429,
       html: errorData,
@@ -266,42 +301,63 @@ async function fetchWithChallenge(baseUrl, opts = {}) {
     };
   }
 
-  if (first.status === 200 && !errorData.includes(marker)) {
+  if (first.status === 200 && !token) {
     return { status: 200, html: errorData, challenge: null };
   }
 
-  if (!errorData.includes(marker)) {
+  if (!token) {
+    const isFirewallBlock =
+      first.status === 403 && errorData.includes('This request was blocked');
     return {
       status: first.status,
       html: errorData,
       challenge: null,
-      error: 'Upstream error (not a Vercel challenge)',
+      error: isFirewallBlock
+        ? 'Blocked by upstream Vercel Firewall (403); try configuring PROXY_URL'
+        : 'Upstream error (not a Vercel challenge)',
     };
   }
 
-  // 3. solve challenge
-  const _vcrct = errorData.split(marker)[1].split('"')[0];
-  const solution = await solveChallenge(_vcrct);
-  const submitRes = await submitChallengeSolution(baseUrl, _vcrct, solution);
+  const version = getChallengeVersion(token);
+  if (version !== '1') {
+    return {
+      status: first.status,
+      html: errorData,
+      challenge: {
+        solved: false,
+        version: Number(version) || version,
+        mitigated: mitigated || 'challenge',
+      },
+      error: `Target returned Vercel Security Checkpoint v${version} (WASM/browser challenge not solvable by v1 PoW)`,
+    };
+  }
+
+  // 3. solve v1 challenge
+  const solution = await solveChallenge(token);
+  const submitRes = await submitChallengeSolution(baseUrl, token, solution);
   const setCookie = submitRes.headers['set-cookie'] || [];
   const cookieStr = setCookie.join('; ');
   if (cookieStr) await setClearance(baseUrl, cookieStr);
 
   // 4. fetch final
   await throttle();
-  let finalRes = await fetchFinalWithCookie(baseUrl, cookieStr);
+  let finalRes = await fetchFinalWithCookie(targetUrl, cookieStr);
 
-  // 5. retry 1x kalau masih 403 + token baru
+  // 5. retry 1x kalau masih 403/429 + token v1 baru
   let retried = false;
-  if (finalRes.status === 403 && String(finalRes.data).includes(marker)) {
-    const _vcrct2 = String(finalRes.data).split(marker)[1].split('"')[0];
-    const solution2 = await solveChallenge(_vcrct2);
-    const submitRes2 = await submitChallengeSolution(baseUrl, _vcrct2, solution2);
+  const retryToken = extractChallengeToken(finalRes);
+  if (
+    (finalRes.status === 403 || finalRes.status === 429) &&
+    retryToken &&
+    getChallengeVersion(retryToken) === '1'
+  ) {
+    const solution2 = await solveChallenge(retryToken);
+    const submitRes2 = await submitChallengeSolution(baseUrl, retryToken, solution2);
     const setCookie2 = submitRes2.headers['set-cookie'] || [];
     const cookieStr2 = setCookie2.join('; ');
     if (cookieStr2) await setClearance(baseUrl, cookieStr2);
     await throttle();
-    finalRes = await fetchFinalWithCookie(baseUrl, cookieStr2);
+    finalRes = await fetchFinalWithCookie(targetUrl, cookieStr2);
     retried = true;
   }
 
@@ -309,7 +365,7 @@ async function fetchWithChallenge(baseUrl, opts = {}) {
     status: finalRes.status,
     html: finalRes.data,
     challenge: {
-      solved: true,
+      solved: finalRes.status === 200,
       submitStatus: submitRes.status,
       solutionLength: solution.length,
       finalStatus: finalRes.status,
@@ -357,15 +413,20 @@ export default async function handler(req, res) {
     return;
   }
 
-  let BASE_URL;
+  let TARGET_URL;
   try {
-    BASE_URL = new URL(url).origin;
+    const parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      res.status(400).json({ error: 'Invalid URL protocol (must be http or https)', url });
+      return;
+    }
+    TARGET_URL = parsedUrl.href;
   } catch {
     res.status(400).json({ error: 'Invalid URL', url });
     return;
   }
 
-  const cacheKey = `page:${BASE_URL}`;
+  const cacheKey = `page:${TARGET_URL}`;
 
   try {
     // cache HTML (kecuali nocache)
@@ -389,9 +450,9 @@ export default async function handler(req, res) {
       }
     }
 
-    const result = await fetchWithChallenge(BASE_URL);
+    const result = await fetchWithChallenge(TARGET_URL);
 
-    if (result.status === 429) {
+    if (result.status === 429 && !result.challenge) {
       res.status(429).json({
         url,
         ok: false,
@@ -448,9 +509,9 @@ if (
     process.exit(1);
   }
   (async () => {
-    const BASE_URL = new URL(target).origin;
+    const TARGET_URL = new URL(target).href;
     try {
-      const result = await fetchWithChallenge(BASE_URL);
+      const result = await fetchWithChallenge(TARGET_URL);
       console.log(
         JSON.stringify(
           {
