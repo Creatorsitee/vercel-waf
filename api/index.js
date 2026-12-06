@@ -406,6 +406,18 @@ export default async function handler(req, res) {
   }
 
   if (!url || typeof url !== 'string') {
+    if (req.method === 'GET' && (req.url === '/' || req.query?.root === '1')) {
+      res.status(200).json({
+        ok: true,
+        service: 'vercel-challenge-solver',
+        usage: 'GET /api/index?url=https://example.com  or  POST /api/index { "url": "..." }',
+        options: {
+          raw: 'Append &raw=1 or { "raw": true } to return raw HTML',
+          nocache: 'Append &nocache=1 or { "nocache": true } to bypass cache',
+        },
+      });
+      return;
+    }
     res.status(400).json({
       error: 'Missing "url" parameter',
       usage: 'GET /api/index?url=https://example.com  or  POST { "url": "..." }',
